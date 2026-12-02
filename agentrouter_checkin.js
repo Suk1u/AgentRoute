@@ -441,25 +441,57 @@ function httpRequest(options, cfg) {
 }
 
 /**
- * 带重试的请求：只对网络层失败（TLS 握手、连接中断、超时）重试；
+ * 带重试的请求：
+ *  - 网络层失败（TLS 握手、连接中断、超时）最多重试 MAX_RETRIES 次；
+ *  - 传 retryOnHtml=true 时，若返回 HTTP 200 的 text/html（阿里云 WAF 挑战页），
+ *    合并挑战响应里的 Set-Cookie 后再试，间隔递增。
  * 环境不支持等确定性错误不重试。
  */
-async function httpRequestWithRetry(options, cfg, label) {
+async function httpRequestWithRetry(options, cfg, label, opts) {
+  opts = opts || {};
+  const htmlRetries = opts.retryOnHtml ? (opts.htmlRetries === undefined ? 2 : opts.htmlRetries) : 0;
   let lastError = null;
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-    if (attempt > 0) {
-      const wait = RETRY_DELAY_MS * Math.pow(2, attempt - 1);
-      log((label || "请求") + " 第 " + attempt + " 次重试（等待 " + wait + "ms）");
-      await sleep(wait);
-    }
+  let extraHeaders = {};
+  let transportAttempts = 0;
+  let htmlAttempts = 0;
+
+  while (true) {
+    const reqOptions = Object.keys(extraHeaders).length
+      ? Object.assign({}, options, { headers: Object.assign({}, options.headers || {}, extraHeaders) })
+      : options;
+
+    let res;
     try {
-      return await httpRequest(options, cfg);
+      res = await httpRequest(reqOptions, cfg);
     } catch (e) {
       lastError = e;
-      const summary = summarizeNetworkError(e);
-      log((label || "请求") + " 失败: " + summary + " | 原始错误: " + errText(e));
+      log((label || "请求") + " 失败: " + summarizeNetworkError(e) + " | 原始错误: " + errText(e));
       if (/不支持/.test(errText(e))) break; // 环境/方法不支持，重试无意义
+      if (transportAttempts >= MAX_RETRIES) break;
+      transportAttempts++;
+      const wait = RETRY_DELAY_MS * Math.pow(2, transportAttempts - 1);
+      log((label || "请求") + " 第 " + transportAttempts + " 次重试（等待 " + wait + "ms）");
+      await sleep(wait);
+      continue;
     }
+
+    if (htmlRetries > 0 && res.status === 200 &&
+        getHeader(res.headers, "content-type").toLowerCase().indexOf("text/html") >= 0 &&
+        htmlAttempts < htmlRetries) {
+      htmlAttempts++;
+      const snippet = String(res.body || "").replace(/\s+/g, " ").slice(0, 140);
+      log((label || "请求") + " 返回 HTML（疑似 WAF 挑战，第 " + htmlAttempts + " 次重试）: " + snippet);
+      const challengeCookie = buildCookieHeader(res.headers);
+      if (challengeCookie) {
+        const existing = (options.headers && options.headers["Cookie"]) || "";
+        extraHeaders["Cookie"] = existing ? existing + "; " + challengeCookie : challengeCookie;
+      }
+      const wait = 1200 * htmlAttempts;
+      await sleep(wait);
+      continue;
+    }
+
+    return res;
   }
   throw lastError;
 }
@@ -469,6 +501,8 @@ async function httpRequestWithRetry(options, cfg, label) {
 function parseJsonResponse(res, label) {
   const contentType = getHeader(res.headers, "content-type").toLowerCase();
   if (contentType.indexOf("text/html") >= 0) {
+    const snippet = String(res.body || "").replace(/\s+/g, " ").slice(0, 180);
+    log(label + " 返回 HTML（HTTP " + res.status + "）片段: " + snippet);
     throw new Error(label + "返回 HTML（HTTP " + res.status + "），可能被 WAF 拦截或接口已变化");
   }
   try {
@@ -541,15 +575,26 @@ function makeResult(name, status, message, username, quota) {
 
 /* ============================ 业务逻辑 ============================ */
 
-async function verifyCheckin(cfg, uid, cookie, freshWindowSeconds, windowDays) {
-  if (!uid) return { level: "error", detail: "缺少 uid，跳过日志核验" };
-
+/** 带浏览器常见请求头的 GET，降低被 WAF 判为爬虫的概率 */
+function apiGetHeaders(cfg, uid, cookie) {
   const headers = {
     "Accept": "application/json, text/plain, */*",
-    "User-Agent": USER_AGENT
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "User-Agent": USER_AGENT,
+    "Referer": cfg.baseUrl + "/console",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin"
   };
   headers[SELF_LOG_HEADER] = String(uid);
   if (cookie) headers["Cookie"] = cookie;
+  return headers;
+}
+
+async function verifyCheckin(cfg, uid, cookie, freshWindowSeconds, windowDays) {
+  if (!uid) return { level: "error", detail: "缺少 uid，跳过日志核验" };
+
+  const headers = apiGetHeaders(cfg, uid, cookie);
 
   let res;
   try {
@@ -557,7 +602,7 @@ async function verifyCheckin(cfg, uid, cookie, freshWindowSeconds, windowDays) {
       url: cfg.baseUrl + API_SELF_LOG + "?p=1&page_size=20",
       method: "GET",
       headers: headers
-    }, cfg, "签到日志查询");
+    }, cfg, "签到日志查询", { retryOnHtml: true, htmlRetries: 2 });
   } catch (e) {
     return { level: "error", detail: "日志查询异常: " + summarizeNetworkError(e) + "（已重试 " + MAX_RETRIES + " 次）" };
   }
@@ -610,16 +655,14 @@ async function fetchQuotaDetails(cfg, uid, cookie, loginData) {
   const fallback = quotaDetailsFromUserData(loginData, "login-fallback");
   if (!uid) return { details: fallback, warning: "缺少 uid，无法查询完整账户额度" };
 
-  const headers = {
-    "Accept": "application/json, text/plain, */*",
-    "User-Agent": USER_AGENT
-  };
-  headers[SELF_LOG_HEADER] = String(uid);
-  if (cookie) headers["Cookie"] = cookie;
+  const headers = apiGetHeaders(cfg, uid, cookie);
 
   let res;
   try {
-    res = await httpRequestWithRetry({ url: cfg.baseUrl + API_USER_SELF, method: "GET", headers: headers }, cfg, "账户额度查询");
+    res = await httpRequestWithRetry(
+      { url: cfg.baseUrl + API_USER_SELF, method: "GET", headers: headers },
+      cfg, "账户额度查询", { retryOnHtml: true, htmlRetries: 2 }
+    );
   } catch (e) {
     return { details: fallback, warning: "账户额度查询异常: " + summarizeNetworkError(e) + "（已重试 " + MAX_RETRIES + " 次）" };
   }
@@ -659,11 +702,15 @@ async function loginAndCheckin(account, cfg) {
         "User-Agent": USER_AGENT,
         "Content-Type": "application/json",
         "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         "Referer": cfg.baseUrl + "/login",
-        "Origin": cfg.baseUrl
+        "Origin": cfg.baseUrl,
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin"
       },
       body: JSON.stringify({ username: account.email, password: account.password })
-    }, cfg, "登录签到");
+    }, cfg, "登录签到", { retryOnHtml: true, htmlRetries: 2 });
   } catch (e) {
     return makeResult(name, "fail", "登录请求异常: " + summarizeNetworkError(e) + "（已重试 " + MAX_RETRIES + " 次）", "", null);
   }
