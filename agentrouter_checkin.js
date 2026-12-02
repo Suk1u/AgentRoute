@@ -59,6 +59,11 @@ const USER_AGENT =
 let finished = false;
 let notifyEnabled = true;
 
+/* 网络层重试：TLS 握手失败 / 连接中断 / 超时通常是出站节点或 DNS 的瞬时问题，
+   单次失败不应直接放弃额度与日志核验。 */
+const MAX_RETRIES = 2;        // 额外重试次数（共 3 次尝试）
+const RETRY_DELAY_MS = 800;   // 首次重试等待，之后指数退避
+
 /* ============================ 基础工具 ============================ */
 
 function finish() {
@@ -86,6 +91,26 @@ function errText(err) {
     return String(err.message || err.error || JSON.stringify(err));
   }
   return String(err === null || err === undefined ? "未知错误" : err);
+}
+
+function sleep(ms) {
+  return new Promise(function (resolve) { setTimeout(resolve, ms); });
+}
+
+/** BoringSSL 的 TLS 握手错误（WRONG_VERSION_NUMBER 等）通常是出站节点/网络问题 */
+function isTlsHandshakeError(text) {
+  return /TLS handshake|WRONG_VERSION_NUMBER|SSL routines|OPENSSL_internal|handshake failed/i.test(text);
+}
+
+/** 把冗长的底层错误压缩成一句可读原因，原始信息仍写进脚本日志 */
+function summarizeNetworkError(err) {
+  const text = errText(err);
+  if (isTlsHandshakeError(text)) {
+    return "TLS 握手失败（出站节点或网络异常）";
+  }
+  if (/timeout|timed out|超时/i.test(text)) return "请求超时";
+  if (/refused|reset|EOF|broken pipe|Connection/i.test(text)) return "连接被中断";
+  return text;
 }
 
 function trim(value) {
@@ -384,7 +409,9 @@ function httpRequest(options, cfg) {
       headers: options.headers || {},
       timeout: cfg.timeoutSeconds,
       "auto-redirect": true,
-      "auto-cookie": false
+      "auto-cookie": false,
+      // Surge：保留重复的 Set-Cookie 头，避免会话 Cookie 被合并丢失
+      "full-header-mode": true
     };
     if (options.body !== undefined && options.body !== null) opts.body = options.body;
     if (cfg.policy) opts.policy = cfg.policy;
@@ -411,6 +438,30 @@ function httpRequest(options, cfg) {
       });
     });
   });
+}
+
+/**
+ * 带重试的请求：只对网络层失败（TLS 握手、连接中断、超时）重试；
+ * 环境不支持等确定性错误不重试。
+ */
+async function httpRequestWithRetry(options, cfg, label) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    if (attempt > 0) {
+      const wait = RETRY_DELAY_MS * Math.pow(2, attempt - 1);
+      log((label || "请求") + " 第 " + attempt + " 次重试（等待 " + wait + "ms）");
+      await sleep(wait);
+    }
+    try {
+      return await httpRequest(options, cfg);
+    } catch (e) {
+      lastError = e;
+      const summary = summarizeNetworkError(e);
+      log((label || "请求") + " 失败: " + summary + " | 原始错误: " + errText(e));
+      if (/不支持/.test(errText(e))) break; // 环境/方法不支持，重试无意义
+    }
+  }
+  throw lastError;
 }
 
 /* ============================ 数据解析与格式化 ============================ */
@@ -502,13 +553,13 @@ async function verifyCheckin(cfg, uid, cookie, freshWindowSeconds, windowDays) {
 
   let res;
   try {
-    res = await httpRequest({
+    res = await httpRequestWithRetry({
       url: cfg.baseUrl + API_SELF_LOG + "?p=1&page_size=20",
       method: "GET",
       headers: headers
-    }, cfg);
+    }, cfg, "签到日志查询");
   } catch (e) {
-    return { level: "error", detail: "日志查询异常: " + errText(e) };
+    return { level: "error", detail: "日志查询异常: " + summarizeNetworkError(e) + "（已重试 " + MAX_RETRIES + " 次）" };
   }
 
   if (res.status !== 200 || getHeader(res.headers, "content-type").toLowerCase().indexOf("text/html") >= 0) {
@@ -568,9 +619,9 @@ async function fetchQuotaDetails(cfg, uid, cookie, loginData) {
 
   let res;
   try {
-    res = await httpRequest({ url: cfg.baseUrl + API_USER_SELF, method: "GET", headers: headers }, cfg);
+    res = await httpRequestWithRetry({ url: cfg.baseUrl + API_USER_SELF, method: "GET", headers: headers }, cfg, "账户额度查询");
   } catch (e) {
-    return { details: fallback, warning: "账户额度查询异常: " + errText(e) };
+    return { details: fallback, warning: "账户额度查询异常: " + summarizeNetworkError(e) + "（已重试 " + MAX_RETRIES + " 次）" };
   }
   if (res.status !== 200) return { details: fallback, warning: "账户额度接口返回 HTTP " + res.status };
 
@@ -601,7 +652,7 @@ async function loginAndCheckin(account, cfg) {
 
   let res;
   try {
-    res = await httpRequest({
+    res = await httpRequestWithRetry({
       url: cfg.baseUrl + API_LOGIN,
       method: "POST",
       headers: {
@@ -612,9 +663,9 @@ async function loginAndCheckin(account, cfg) {
         "Origin": cfg.baseUrl
       },
       body: JSON.stringify({ username: account.email, password: account.password })
-    }, cfg);
+    }, cfg, "登录签到");
   } catch (e) {
-    return makeResult(name, "fail", "登录请求异常: " + maskSecrets(errText(e), account), "", null);
+    return makeResult(name, "fail", "登录请求异常: " + summarizeNetworkError(e) + "（已重试 " + MAX_RETRIES + " 次）", "", null);
   }
 
   let payload;
